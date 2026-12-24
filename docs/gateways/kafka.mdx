@@ -138,6 +138,8 @@ Configure `metadata.partitions_max` on Iggy to bound topic creation. Its default
 
 Do not mix `LISTENERS` with the single-listener advertised host/port or SASL toggle. Use matching `ADVERTISED_LISTENERS`. TLS needs `IGGY_KAFKA_TLS_CERT_FILE` and `IGGY_KAFKA_TLS_KEY_FILE`. The bridge hop uses `IGGY_KAFKA_IGGY_TLS_ENABLED`, `IGGY_KAFKA_IGGY_TLS_DOMAIN` and `IGGY_KAFKA_IGGY_TLS_CA_FILE`.
 
+A gateway release newer than 0.2.0 also uses `IGGY_KAFKA_IGGY_IPC_ENABLED` (default `true` on Linux) on the bridge hop. On the host of the Iggy server, each bridge client moves to the shared memory link after its sign-in. The link does not encrypt. With `IGGY_KAFKA_IGGY_TLS_ENABLED=true`, the default is `false`, and the bridge stays on TLS. Each bridge client on the link takes 768 KiB of `/dev/shm` on the side of the gateway and 960 KiB on the side of the server, at the default chunk size. With the default limits, all bridge clients together take about 440 MiB. See [Memory](/docs/server/shared-memory-link#memory). At start, the gateway logs the value of `IGGY_KAFKA_IGGY_IPC_ENABLED` that it uses.
+
 The [gateway configuration reference](https://github.com/apache/iggy/blob/master/gateways/kafka/README.md) also lists timeouts, TLS reload, client-certificate mapping, authentication capacity and producer session expiry.
 
 ## Limits
@@ -165,7 +167,7 @@ On gateway builds that support `IGGY_KAFKA_BROKERS_BY_CLIENT_CIDR`, one listener
 
 With the bridge and broker list configured, the shared coordinator log is enabled by default. It stores group generations, offset commits and deletions in Iggy. The bridge account needs `manage_servers` for metadata changes. Explicitly enabling the log with insufficient permissions stops startup. An implicitly enabled log can fall back with a warning, so inspect startup logs.
 
-The coordinator log uses 16 partitions. The owner of partition zero is the controller for topic management. Other gateways return `NOT_CONTROLLER`, and the Kafka admin client follows it. After a gateway fails, another gateway takes over its assigned groups once the Iggy session expires and ownership moves.
+The coordinator log uses 16 partitions. The owner of partition zero is the controller for topic management. Other gateways return `NOT_CONTROLLER`, and the Kafka admin client follows it. A gateway that knows no owner of partition zero names controller `-1`, and the admin client waits until one is known. If the controller is gone and no gateway can load partition zero, another gateway replaces it within 25 minutes. A new controller refuses to add partitions for its first 25 seconds, so that it does not add them a second time beside the controller before it. After a gateway fails, another gateway takes over its assigned groups once the Iggy session expires and ownership moves.
 
 Use consistent coordinator-log configuration across gateways. With it disabled, the gateway with the lowest node ID coordinates all groups, and groups wait while it is down. See the [multi-gateway deployment reference](https://github.com/apache/iggy/blob/master/gateways/kafka/README.md#several-gateways-4515) for permissions and takeover timing.
 

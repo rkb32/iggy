@@ -67,6 +67,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::MetadataSubmitError;
 use metadata::impls::metadata::{BoundSession, StreamsFrontend};
+use nix::time::{ClockId, clock_gettime};
 use secrecy::ExposeSecret;
 use server_common::Message;
 use server_common::crypto;
@@ -117,7 +118,8 @@ where
     {
         return Err(LoginRegisterError::InvalidCredentials);
     }
-    shard.plane.metadata().mux_stm.users().read(|users| {
+    let cpu_before = thread_cpu_time();
+    let verified = shard.plane.metadata().mux_stm.users().read(|users| {
         if users.items.is_empty() {
             return Err(LoginRegisterError::Transient(
                 MetadataSubmitError::NotCaughtUp,
@@ -150,7 +152,14 @@ where
             user.id,
             CredentialProof::account(user.created_at.as_micros(), user.access_revision),
         ))
-    })
+    });
+    shard.note_password_check(thread_cpu_time().saturating_sub(cpu_before));
+    verified
+}
+
+/// The CPU time of this thread so far. Zero where the clock is missing.
+fn thread_cpu_time() -> Duration {
+    clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).map_or(Duration::ZERO, Duration::from)
 }
 
 pub fn verify_pat_credentials<B, MJ, S, SB>(
@@ -1120,6 +1129,7 @@ const fn logout_deny_code(error: &MetadataSubmitError) -> IggyError {
         MetadataSubmitError::NotPrimary
         | MetadataSubmitError::NotCaughtUp
         | MetadataSubmitError::PipelineFull
+        | MetadataSubmitError::DepartingVoterDuty(_)
         | MetadataSubmitError::PrimaryUnreachable
         | MetadataSubmitError::ClientIdOwnedByAnotherUser
         | MetadataSubmitError::Unauthenticated
@@ -1525,8 +1535,8 @@ async fn try_external_auth_login<B, MJ, S, SB>(
 mod tests {
     use super::*;
     use crate::dispatch::test_support::{
-        FIRST_BOOT, SECOND_BOOT, SpyBus, TestMux, TestShard, prepare_message, register_reply,
-        request_message, test_shard,
+        FIRST_BOOT, SECOND_BOOT, SpyBus, TestMux, TestShard, acknowledge_heartbeat,
+        prepare_message, register_reply, request_message, test_shard,
     };
     use crate::session_manager::SessionBinding;
     use consensus::{LocalPipeline, Plane as _, PlaneKind, VsrConsensus};
@@ -1554,6 +1564,21 @@ mod tests {
     use std::future::Future;
     use std::mem::size_of;
     use std::sync::Arc;
+
+    #[test]
+    fn given_a_thread_that_waits_and_works_when_reading_its_cpu_time_should_count_only_the_work() {
+        const WAIT: Duration = Duration::from_millis(50);
+        let before_the_wait = thread_cpu_time();
+        std::thread::sleep(WAIT);
+        let after_the_wait = thread_cpu_time();
+        let hash = crypto::hash_password("password");
+        let after_the_work = thread_cpu_time();
+
+        assert!(crypto::verify_password("password", &hash));
+        let waiting = after_the_wait.saturating_sub(before_the_wait);
+        assert!(waiting < WAIT / 2, "{waiting:?}");
+        assert!(after_the_work > after_the_wait);
+    }
 
     #[test]
     fn given_uninitialized_root_when_verifying_credentials_should_return_a_retryable_failure() {
@@ -1804,6 +1829,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
                 preallocate_segments: false,
@@ -1940,6 +1966,8 @@ mod tests {
         const ROTATION: u64 = EPOCH + 1;
         const VERIFIER: [u8; 32] = [0x5a; 32];
         let primary_bus = SpyBus::default();
+        // Password hashing is slow, so a running clock could end the lease.
+        primary_bus.monotonic.set(Some(1));
         let primary = Rc::new(test_shard(&primary_bus, 0, 3, FIRST_BOOT));
         let backup = Rc::new(test_shard(&SpyBus::default(), 1, 3, FIRST_BOOT));
         let original_hash = server_common::crypto::hash_password("original");
@@ -1952,6 +1980,7 @@ mod tests {
                 .ensure_root_user("root", &original_hash);
         }
         let metadata = primary.plane.metadata();
+        acknowledge_heartbeat(metadata.consensus.as_ref().expect("metadata consensus"));
         metadata
             .client_table
             .borrow_mut()
@@ -2493,6 +2522,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
                 preallocate_segments: false,

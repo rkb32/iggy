@@ -52,8 +52,9 @@ use tokio::time::Instant;
 use iggy_gateway_kafka::auth::{IggyAuthenticator, SaslAuthenticator};
 use iggy_gateway_kafka::bridge::{
     BridgeError, DEFAULT_FETCH_SLOTS, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_RECORD_WAITS, IggyBridge,
-    IggyBridgeConfig, IggyTls, KnownNodes, OffsetCalls, PartitionBatch, ProduceSessionLimits,
-    Producer, Reach, SignIns, TopicCreationOutcome, TopicDefaults, TopicMapping, TopicOverride,
+    IggyBridgeConfig, IggyTls, KnownNodes, OffsetCalls, OffsetWrite, PartitionBatch,
+    ProduceSessionLimits, Producer, Reach, SignIns, TopicCreationOutcome, TopicDefaults,
+    TopicMapping, TopicOverride,
 };
 use iggy_gateway_kafka::protocol::api::ERROR_REQUEST_TIMED_OUT;
 use iggy_gateway_kafka::protocol::sasl::PlainCredentials;
@@ -106,6 +107,8 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
     let mut config = server.test_config();
     let upstream = config.address.clone();
     config.address = listener.local_addr().expect("relay address").to_string();
+    // The shared memory link would take the bridge past the relay.
+    config.ipc_enabled = false;
     let (replies, gate) = watch::channel(None::<Arc<Notify>>);
     let mut relays = JoinSet::new();
     relays.spawn(async move {
@@ -257,7 +260,11 @@ async fn given_timed_out_writes_when_writing_again_should_resolve_all_client_lan
         let result = with_reply_gate(
             &replies,
             hold,
-            bridge.commit_group_offsets("recovery", &[(&target, 0, offset)], &calls),
+            bridge.commit_group_offsets(
+                "recovery",
+                &[OffsetWrite::new(&target, 0, offset)],
+                &calls,
+            ),
         )
         .await
         .remove(0);
@@ -676,6 +683,7 @@ async fn connect_to_unreachable_iggy_returns_err_not_panic() {
         fetch_slots: DEFAULT_FETCH_SLOTS,
         record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
+        ipc_enabled: true,
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: false,
         nodes: KnownNodes::default(),
@@ -707,6 +715,7 @@ async fn connect_to_a_black_hole_address_times_out_instead_of_hanging() {
         fetch_slots: DEFAULT_FETCH_SLOTS,
         record_waits: DEFAULT_RECORD_WAITS,
         tls: IggyTls::default(),
+        ipc_enabled: true,
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: false,
         nodes: KnownNodes::default(),

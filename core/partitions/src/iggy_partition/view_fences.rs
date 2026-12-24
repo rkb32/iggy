@@ -90,20 +90,64 @@ where
             .held_through(self.consensus.commit_min())
     }
 
+    /// Whether this replica holds every op that it knows is committed.
+    #[must_use]
+    pub fn holds_known_commits(&self) -> bool {
+        let commit_max = self.consensus.commit_max();
+        self.log
+            .journal()
+            .inner
+            .held_through_until(self.consensus.commit_min(), commit_max)
+            >= commit_max
+    }
+
+    /// Learners confirm only the applied history they can recover after a crash.
+    #[must_use]
+    pub fn durable_applied_op(&self) -> Option<u64> {
+        if self.requires_state_transfer()
+            || !self.can_report_progress()
+            || !self.wal_keeps_log_view()
+        {
+            return None;
+        }
+        let applied = self.consensus.commit_min();
+        let Some(wal) = &self.persistence else {
+            return Some(applied);
+        };
+        let durable = applied.min(wal.durable_op());
+        ((applied == 0 || durable > 0) && wal.is_durable_through(durable)).then_some(durable)
+    }
+
+    fn can_report_progress(&self) -> bool {
+        self.consensus.is_normal()
+            && !self.consensus.is_transferring()
+            && !self.consensus.has_untrusted_log()
+            && !self.view_fenced()
+            && !self.read_history_is_changing()
+    }
+
     /// The held prefix finds replication gaps. The received prefix inside it
     /// follows the same per-operation durability contract as prepare acks.
     #[must_use]
     pub fn replication_progress(&self) -> Option<consensus::BackupPrefix> {
-        if !self.consensus.is_normal()
-            || self.consensus.is_transferring()
-            || self.consensus.has_untrusted_log()
-            || self.view_fenced()
-            || self.read_history_is_changing()
-        {
+        if self.consensus.needs_superblock_persist() || !self.can_report_progress() {
             return None;
         }
         let held_through = self.held_through();
         let mut held = self.consensus.commit_min();
+        // Busy also stops retransmits. Only pause a full backup when the
+        // committed prefix it already holds can drain without another ack.
+        let committed = held_through
+            .min(self.consensus.commit_max())
+            .min(self.consensus.sequencer().current_sequence());
+        if self
+            .persistence
+            .as_ref()
+            .is_some_and(|wal| (held..committed).contains(&wal.head()))
+            && !self.repair_fetch_ready()
+        {
+            return None;
+        }
         let mut received = None;
         while held < held_through {
             let next = held + 1;

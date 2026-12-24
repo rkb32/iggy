@@ -489,12 +489,8 @@ async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answe
             .send()
             .await
             .expect("the target answers");
-        let AttemptOutcome::Relay(answer) = classify_forwarded_reply(
-            response,
-            &Method::GET,
-            RelayKind::Partition(PartitionEffect::Read),
-        )
-        .await
+        let AttemptOutcome::Relay(answer) =
+            classify_forwarded_reply(response, RelayKind::Partition(PartitionEffect::Read)).await
         else {
             panic!("a 403 is never retried")
         };
@@ -517,6 +513,42 @@ async fn given_a_refusal_of_this_nodes_relay_proof_when_classifying_should_answe
             (StatusCode::FORBIDDEN, None),
         ]
     );
+    server.join().expect("HTTP server finished");
+}
+
+/// The primary already acknowledged a successful partition reply, and a
+/// committing poll may already have stored its offset, so its size is not
+/// refused: a reply that declares more than the body bound still streams,
+/// whatever the method. A metadata reply of that size is still refused.
+#[compio::test]
+async fn given_a_successful_partition_reply_above_the_body_bound_when_classifying_should_stream_it()
+{
+    install_default_crypto_provider();
+    let forward =
+        build_forward_state(&HttpTlsConfig::default(), 1024, None).expect("forward client");
+    let oversized = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        RESPONSE_BODY_LIMIT + 1
+    );
+    let (address, server) = answer_with(vec![oversized.clone(), oversized]);
+    let mut statuses = Vec::new();
+    for kind in [
+        RelayKind::Partition(PartitionEffect::Write),
+        RelayKind::Metadata,
+    ] {
+        let response = forward
+            .client
+            .post(format!("http://{address}/messages/deferred"))
+            .expect("poll request")
+            .send()
+            .await
+            .expect("the target answers");
+        let AttemptOutcome::Relay(answer) = classify_forwarded_reply(response, kind).await else {
+            panic!("a 200 is never retried")
+        };
+        statuses.push(answer.status());
+    }
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_GATEWAY]);
     server.join().expect("HTTP server finished");
 }
 
@@ -757,6 +789,7 @@ async fn given_a_relay_from_an_account_its_op_created_when_the_hop_target_lags_s
     reply
         .try_send(PartitionReadReply::Poll {
             context: metadata.context(READER_CREATED_AT),
+            empty_permit: None,
             fragments: Vec::new().into(),
             current_offset: 0,
             encryptor: None,
@@ -1073,7 +1106,7 @@ async fn forwarded_poll_streams_large_body_and_retains_admission() {
         Ok::<_, cyper::Error>(chunk.clone())
     }));
     let response = retain_forward_guard(
-        Response::new(stream_poll_body(stream)),
+        Response::new(stream_partition_body(stream)),
         guard,
         FORWARD_ATTEMPT_TIMEOUT,
     );
@@ -1094,7 +1127,7 @@ async fn dropping_forwarded_poll_body_releases_admission() {
     let in_flight = Rc::new(Cell::new(0));
     let guard = ForwardGuard::admit(&in_flight).expect("forward admitted");
     let response = retain_forward_guard(
-        Response::new(stream_poll_body(futures::stream::pending())),
+        Response::new(stream_partition_body(futures::stream::pending())),
         guard,
         FORWARD_ATTEMPT_TIMEOUT,
     );
@@ -1115,8 +1148,11 @@ async fn a_progressing_forwarded_poll_outlives_the_idle_timeout() {
         compio::time::sleep(CHUNK_DELAY).await;
         Ok::<_, cyper::Error>(Bytes::from_static(b"chunk"))
     });
-    let response =
-        retain_forward_guard(Response::new(stream_poll_body(stream)), guard, IDLE_TIMEOUT);
+    let response = retain_forward_guard(
+        Response::new(stream_partition_body(stream)),
+        guard,
+        IDLE_TIMEOUT,
+    );
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("progressing body must not expire");
@@ -1134,8 +1170,11 @@ async fn an_unread_forwarded_poll_expires_and_releases_upstream() {
     let stream = futures::stream::unfold(held, |held| async move {
         Some((Ok::<_, cyper::Error>(Bytes::from_static(b"chunk")), held))
     });
-    let response =
-        retain_forward_guard(Response::new(stream_poll_body(stream)), guard, BODY_TIMEOUT);
+    let response = retain_forward_guard(
+        Response::new(stream_partition_body(stream)),
+        guard,
+        BODY_TIMEOUT,
+    );
     compio::time::sleep(BODY_TIMEOUT * 3).await;
     assert_eq!(in_flight.get(), 0, "unread bodies must release admission");
     assert_eq!(Rc::strong_count(&upstream), 1, "upstream must be dropped");
@@ -1170,12 +1209,8 @@ async fn forwarded_poll_accepts_large_http_content_length() {
         .await
         .expect("poll response");
     assert_eq!(response.content_length(), Some(65 * 1024 * 1024));
-    let AttemptOutcome::Relay(response) = classify_forwarded_reply(
-        response,
-        &Method::GET,
-        RelayKind::Partition(PartitionEffect::Read),
-    )
-    .await
+    let AttemptOutcome::Relay(response) =
+        classify_forwarded_reply(response, RelayKind::Partition(PartitionEffect::Read)).await
     else {
         panic!("successful poll must not be retried")
     };
@@ -1372,6 +1407,161 @@ async fn given_an_outcome_that_is_not_a_gate_refusal_when_routing_should_answer_
         (1, 1),
         "a hop target looks its view up for the refusal and never relays"
     );
+}
+
+/// A relay reaching a sealed source past its cut must not hold the slot until
+/// the deadline. The owner refuses the primary lookup as transient, and the
+/// route epoch check answers `NotPrimary` at once so the relay bounces back.
+#[compio::test]
+async fn given_a_sealed_source_relay_target_when_routing_by_epoch_should_refuse_not_primary_at_once()
+ {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(
+        PartitionHop::Target(PartitionRoute {
+            partition_id: 0,
+            context: NO_CONTEXT,
+            configuration_epoch: 1,
+            budget: BUDGET,
+        }),
+        BUDGET,
+    );
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Local,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("the route epoch check looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted,
+        ))
+        .unwrap();
+    let response = answer.await.expect("the sealed source answers");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !response.headers().contains_key(PARTITION_PRIMARY_HEADER),
+        "a refusing copy names no primary"
+    );
+    assert_eq!(attempts.get(), 0, "the relay never ran locally");
+}
+
+/// A relay reaching a copy whose history a delete fence removed answers the
+/// owner's own `HistoryUnavailable` at once rather than polling to the deadline.
+#[compio::test]
+async fn given_a_deleted_history_relay_target_when_routing_by_epoch_should_answer_history_unavailable()
+ {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(
+        PartitionHop::Target(PartitionRoute {
+            partition_id: 0,
+            context: NO_CONTEXT,
+            configuration_epoch: 1,
+            budget: BUDGET,
+        }),
+        BUDGET,
+    );
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Local,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("the route epoch check looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    let response = answer.await.expect("the deleted history answers");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(attempts.get(), 0, "the relay never ran locally");
+}
+
+/// A lookup-first contact whose owner reports the history as deleted answers at
+/// once: the lookup will never name a primary here, so it must not poll out the
+/// deadline into a 503.
+#[compio::test]
+async fn given_a_deleted_history_when_looking_up_the_primary_should_answer_at_once() {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(PartitionHop::Contacted, BUDGET);
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Lookup,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("a lookup-first contact looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    let response = answer.await.expect("the deleted history answers");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        attempts.get(),
+        0,
+        "no local attempt and no poll to the deadline"
+    );
+}
+
+/// A `?ack=none` write whose owner reports the history as deleted surfaces the
+/// deny, so the caller is answered instead of polling for a primary.
+#[compio::test]
+async fn given_a_deleted_history_when_requiring_the_local_primary_should_surface_it() {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let mut answer = pin!(require_local_primary(
+        &state,
+        IggyNamespace::new(1, 1, 0),
+        Instant::now() + BUDGET,
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("require_local_primary looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    assert_eq!(answer.await, Err(IggyError::HistoryUnavailable));
 }
 
 #[compio::test]

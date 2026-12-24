@@ -325,7 +325,7 @@ async fn given_waiting_backup_of_two_when_it_holds_a_stored_consumer_offset_shou
     backup.set_partition_dir(partition_dir);
     // The order of boot: recover the offsets, open the WAL, then clamp.
     crate::partition_storage::recover_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut backup,
         &config,
         namespace,
@@ -614,6 +614,9 @@ fn primary_of_two() -> (tempfile::TempDir, IggyPartition<RecordingBus>) {
     let (mut primary, _) = recording_partition_at(0, 2);
     primary.consensus.set_view(GROUP_OF_TWO_VIEW);
     primary.consensus.set_log_view(GROUP_OF_TWO_VIEW);
+    primary
+        .consensus
+        .mark_superblock_durable(GROUP_OF_TWO_VIEW, GROUP_OF_TWO_VIEW);
     primary.set_partition_dir(directory.path().to_string_lossy().into_owned());
     set_offset_dirs_under(&mut primary, directory.path());
     (directory, primary)

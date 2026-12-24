@@ -33,7 +33,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -59,7 +59,8 @@ use crate::read_runtime::{CompioRuntime, ReadRuntime};
 #[cfg(any(test, feature = "simulator"))]
 use crate::remote_blocks::RemoteReadMetrics;
 use crate::remote_blocks::{
-    OwnStoreGate, PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks, StoreSlot,
+    NextSegment, OwnStoreGate, PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks,
+    StoreSlot,
 };
 use crate::rewrite_share::RewriteShare;
 use crate::segment_chain::SegmentRecord;
@@ -84,6 +85,8 @@ const STORED_SEGMENT_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many segments one check of a stored front asks the store about at a
 /// time.
 const STORED_SEGMENT_CHECKS: usize = 4;
+
+type SegmentRead = Result<Frozen<4096>, DiskFault>;
 
 /// The reads of an [`ObjectStore`], behind a pointer, so a partition does not
 /// carry the provider's type.
@@ -341,7 +344,8 @@ impl FreshReads {
 }
 
 /// The read settings of one incarnation of a partition, which every poll
-/// plan of it shares and reads at each read of the store.
+/// plan of it shares and reads at each read of the store, and what its reads
+/// learned of its batches.
 ///
 /// A plan runs off the pump, after plans built later may have run. Reading
 /// the shared value keeps an older plan from putting back a limit that the
@@ -350,15 +354,23 @@ impl FreshReads {
 /// that is gone.
 #[derive(Debug, Clone, Default)]
 pub struct ReadPolicy {
-    topic: Rc<Cell<(Option<usize>, Option<u64>)>>,
+    shared: Rc<SharedPolicy>,
     left: PartitionLeft,
+}
+
+#[derive(Debug, Default)]
+struct SharedPolicy {
+    /// The limit and readahead of the partition's topic.
+    topic: Cell<(Option<usize>, Option<u64>)>,
+    /// See [`ReadPolicy::widest_batch`].
+    widest_batch: Cell<u64>,
 }
 
 impl ReadPolicy {
     /// The incarnation reads with the limit and readahead of `settings`
     /// from now on.
     pub(crate) fn set(&self, settings: &PartitionReadSettings) {
-        self.topic.set((settings.limit, settings.read_ahead));
+        self.shared.topic.set((settings.limit, settings.read_ahead));
     }
 
     /// The incarnation left the shard, so its reads start no GET and keep
@@ -367,14 +379,28 @@ impl ReadPolicy {
         self.left.set();
     }
 
-    /// What a read reads with now.
-    pub(crate) fn current(&self) -> PartitionReadSettings {
-        let (limit, read_ahead) = self.topic.get();
+    /// What a read reads with now, for a reader that waits until `deadline`.
+    pub(crate) fn current(&self, deadline: Option<Instant>) -> PartitionReadSettings {
+        let (limit, read_ahead) = self.shared.topic.get();
         PartitionReadSettings {
             limit,
             read_ahead,
             left: Some(self.left.clone()),
+            deadline,
         }
+    }
+
+    /// The bytes of the widest batch that the partition committed or that a
+    /// read of it met, so a read tells the next ones what it found.
+    ///
+    /// A high-water, never lowered, and 0 after a restart until a commit or a
+    /// read raises it, so a batch can still be wider.
+    pub(crate) fn widest_batch(&self) -> u64 {
+        self.shared.widest_batch.get()
+    }
+
+    pub(crate) fn note_batch(&self, bytes: u64) {
+        self.shared.widest_batch.set(self.widest_batch().max(bytes));
     }
 }
 
@@ -479,9 +505,10 @@ impl RemoteSegments {
 
     /// Reads of the copy that the node keeps of a geo peer's segments in its
     /// own store, under `layout`, the root of the copy, through the tier
-    /// service `executor`. They go through `cache` as the store in `slot`
-    /// when the cache keeps what reads fetch. The node's own store is always
-    /// open, whatever the peer's state.
+    /// service `executor` of that store. They go through `cache` as the store
+    /// in `slot` when the cache keeps what reads fetch, and share the bound on
+    /// readahead with the reads of the own store. The node's own store is
+    /// always open, whatever the peer's state.
     #[must_use]
     pub fn peer_copy<E>(
         executor: E,
@@ -493,20 +520,17 @@ impl RemoteSegments {
         E: TierExecutor + Clone + 'static,
     {
         let demand: Rc<dyn RemoteObjects> = Rc::new(ExecutorObjects::new(executor.clone()));
-        match cache.filter(|cache| cache.keeps_fetched()) {
-            Some(cache) => Self::through_cache(
-                demand,
-                Rc::new(ExecutorObjects::with_class(
-                    executor,
-                    TierJobClass::SpeculativeFetch,
-                )),
-                layout,
-                cache,
-                slot,
-                Rc::new(OwnStoreGate),
-            ),
-            None => Self::new(demand, layout),
-        }
+        let Some(cache) = cache.filter(|cache| cache.keeps_fetched()) else {
+            return Self::new(demand, layout);
+        };
+        let ahead = Rc::new(ExecutorObjects::with_class(
+            executor,
+            TierJobClass::SpeculativeFetch,
+        ));
+        let gate = Rc::new(OwnStoreGate);
+        let mut remote = Self::through_cache(demand, ahead, layout, cache, slot, gate);
+        remote.blocks = remote.blocks.map(RemoteBlocks::on_own_service);
+        remote
     }
 
     /// Read the node's own store through `cache`, and fetch ahead through
@@ -523,30 +547,10 @@ impl RemoteSegments {
     }
 
     /// The reads through the shard's cache when it keeps what they fetch.
-    fn fetched_into_cache(&self) -> Option<&RemoteBlocks> {
+    pub(crate) fn fetched_into_cache(&self) -> Option<&RemoteBlocks> {
         self.blocks
             .as_ref()
             .filter(|blocks| blocks.cache().keeps_fetched())
-    }
-
-    /// Whether the cache holds all `len` bytes of the segment in `source`
-    /// from byte `position`, for the partition that reads them with
-    /// `settings`, so that a read of them asks the store nothing.
-    pub(crate) fn holds(
-        &self,
-        source: &RemoteRange,
-        position: u64,
-        len: usize,
-        settings: &PartitionReadSettings,
-    ) -> bool {
-        let start = source.range.start + position;
-        let end = start + len as u64;
-        end <= source.range.end
-            && self
-                .reading(source.key.prefix, settings)
-                .ok()
-                .flatten()
-                .is_some_and(|(blocks, _)| blocks.holds_segment(source, &(start..end)))
     }
 
     /// Drop what the cache holds of the `len` bytes of the segment in
@@ -837,7 +841,7 @@ impl RemoteSegments {
 
     /// The key of the `object` of the segment that `source` names, in the
     /// scheme its objects are keyed by.
-    fn object_key(&self, source: &RemoteRange, object: SegmentObject) -> String {
+    pub(crate) fn object_key(&self, source: &RemoteRange, object: SegmentObject) -> String {
         let SegmentKey {
             prefix,
             start_offset,
@@ -865,50 +869,66 @@ impl RemoteSegments {
     /// Exactly `len` bytes of `segment`, from byte `position` of the
     /// segment, for the partition that reads it with `settings` and a
     /// poll that reads `poll_offset` next when it knows that offset. `next`
-    /// is the segment the reader goes on to, if it is in the same store,
-    /// which readahead may run on into.
+    /// is the segment that readahead may continue into, including a local
+    /// segment after the last remote object.
     ///
     /// An error the store may not repeat is retryable. Anything else is not:
     /// a missing object, a refusal, or fewer bytes than the segment holds.
-    pub(crate) async fn read(
+    ///
+    /// Only a complete cache hit returns a ready reply on the left. The
+    /// right side starts no fetch until the poll admits a store wait.
+    pub(crate) fn read(
         &self,
         segment: &RemoteRange,
         position: u64,
         len: usize,
-        next: Option<&RemoteRange>,
+        next: Option<NextSegment<'_>>,
         poll_offset: Option<u64>,
         settings: &PartitionReadSettings,
-    ) -> Result<Frozen<4096>, DiskFault> {
+    ) -> Either<future::Ready<SegmentRead>, impl Future<Output = SegmentRead>> {
         let start = segment.range.start + position;
         let end = start + len as u64;
-        if end > segment.range.end {
-            return Err(DiskFault::Tiered);
+        let cached = self.reading(segment.key.prefix, settings);
+        let key_of = |source: &RemoteRange| self.object_key(source, source.key.object);
+        if end <= segment.range.end
+            && let Ok(Some((blocks, reading))) = &cached
+            && let Some(bytes) =
+                blocks.cached_segment(reading, segment, &key_of, &(start..end), next, poll_offset)
+        {
+            return Either::Left(future::ready(Ok(bytes)));
         }
-        if let Some((blocks, reading)) = self.reading(segment.key.prefix, settings)? {
-            let key_of = |source: &RemoteRange| self.object_key(source, source.key.object);
-            return blocks
-                .read_segment(reading, segment, &key_of, start..end, next, poll_offset)
-                .await;
-        }
-        let key = self.object_key(segment, segment.key.object);
-        let object = self
-            .objects
-            .get_range(&key, start..end)
-            .await
-            .map_err(|error| fault(&key, &error))?;
-        if object.bytes.len() != len {
-            error!(
-                target: "iggy.partitions.diag",
-                plane = "partitions",
-                key,
-                start,
-                asked = len,
-                returned = object.bytes.len(),
-                "remote poll: the object is shorter than its segment"
-            );
-            return Err(DiskFault::Tiered);
-        }
-        Ok(Frozen::from(Owned::<4096>::copy_from_slice(&object.bytes)))
+        Either::Right(async move {
+            if end > segment.range.end {
+                return Err(DiskFault::Tiered);
+            }
+            if let Some((blocks, reading)) = cached? {
+                return blocks
+                    .read_segment(reading, segment, &key_of, start..end, next, poll_offset)
+                    .await;
+            }
+            if settings.left_shard() {
+                return Err(DiskFault::Retryable);
+            }
+            let key = key_of(segment);
+            let object = self
+                .objects
+                .get_range(&key, start..end)
+                .await
+                .map_err(|error| fault(&key, &error))?;
+            if object.bytes.len() != len {
+                error!(
+                    target: "iggy.partitions.diag",
+                    plane = "partitions",
+                    key,
+                    start,
+                    asked = len,
+                    returned = object.bytes.len(),
+                    "remote poll: the object is shorter than its segment"
+                );
+                return Err(DiskFault::Tiered);
+            }
+            Ok(Frozen::from(Owned::<4096>::copy_from_slice(&object.bytes)))
+        })
     }
 
     /// The leading run of `segments` whose `.log` and `.index` the store holds
@@ -1162,9 +1182,8 @@ pub fn fault(key: &str, error: &ObjectStoreError) -> DiskFault {
     );
     match error.class() {
         ErrorClass::Transient => DiskFault::Retryable,
-        ErrorClass::NotFound | ErrorClass::PreconditionFailed | ErrorClass::Permanent => {
-            DiskFault::Tiered
-        }
+        ErrorClass::NotFound => DiskFault::TieredMissing,
+        ErrorClass::PreconditionFailed | ErrorClass::Permanent => DiskFault::Tiered,
     }
 }
 
@@ -1177,6 +1196,20 @@ fn local_fault(path: &str, error: &std::io::Error) -> DiskFault {
         "remote poll: could not write the fetched index"
     );
     DiskFault::Retryable
+}
+
+/// Which object store a remote poll or index fetch targets. Faults and
+/// in-flight index fetches are shared only across polls targeting the same
+/// store so a switch between a local copy and the origin's store never mixes
+/// failures from one store into the other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RemoteStoreKind {
+    /// The partition's primary remote store (this cluster's bucket for a
+    /// tiered topic, or the origin's bucket for a shadow topic).
+    #[default]
+    Primary,
+    /// This cluster's local `keep_copy` store for a shadow partition.
+    PeerCopy,
 }
 
 /// The index fetches of one partition incarnation.
@@ -1199,10 +1232,10 @@ pub struct IndexFetches {
     /// name their index file (see [`RemoteRange::index_file_name`]), so no
     /// second task writes the same file under the first.
     running: RefCell<Vec<(u64, Option<u64>)>>,
-    /// The fetches of `history` that polls can join, by start offset. They
-    /// live here and not in a segment's read state, which the read cache
+    /// The fetches of `history` that polls can join, by start offset and store.
+    /// They live here and not in a segment's read state, which the read cache
     /// replaces while a fetch still runs.
-    joinable: RefCell<Vec<(u64, IndexFetch)>>,
+    joinable: RefCell<Vec<(u64, RemoteStoreKind, IndexFetch)>>,
 }
 
 impl IndexFetches {
@@ -1217,12 +1250,19 @@ impl IndexFetches {
         }
     }
 
-    /// What a plan built now holds of the fetches.
+    /// What a plan built now holds of the fetches against [`RemoteStoreKind::Primary`].
+    #[cfg(test)]
     pub(crate) fn fence(self: &Rc<Self>) -> IndexFetchFence {
+        self.fence_for(RemoteStoreKind::Primary)
+    }
+
+    /// What a plan built now holds of the fetches against `store`.
+    pub(crate) fn fence_for(self: &Rc<Self>, store: RemoteStoreKind) -> IndexFetchFence {
         IndexFetchFence {
             fetches: Rc::clone(self),
             history: self.history.get(),
             replaces: self.replaces.get(),
+            store,
         }
     }
 
@@ -1253,7 +1293,7 @@ impl IndexFetches {
         self.replaces.set(self.replaces.get() + 1);
         self.joinable
             .borrow_mut()
-            .retain(|(start_offset, _)| !starts.contains(start_offset));
+            .retain(|(start_offset, _, _)| !starts.contains(start_offset));
     }
 }
 
@@ -1265,9 +1305,17 @@ pub struct IndexFetchFence {
     history: PollHistoryId,
     /// See [`IndexFetches::replace_segments`].
     replaces: u64,
+    /// The store that polls built with this fence read from.
+    store: RemoteStoreKind,
 }
 
 impl IndexFetchFence {
+    /// Which store polls built with this fence target.
+    #[must_use]
+    pub(crate) const fn store(&self) -> RemoteStoreKind {
+        self.store
+    }
+
     /// Wait for the fetch of the index of the segment at `start_offset`,
     /// which `start` begins unless one runs. `keyed_end_offset` is that of
     /// the segment's [`RemoteRange`].
@@ -1287,13 +1335,18 @@ impl IndexFetchFence {
         // A fetch that every poll stopped waiting for leaves its entry here.
         // One that failed keeps it for the next poll of its segment to learn
         // the failure from.
-        joinable.retain(|(joined, fetch)| *joined == start_offset || !fetch.succeeded());
-        if let Some((_, fetch)) = joinable.iter().find(|(joined, _)| *joined == start_offset) {
+        joinable.retain(|(joined, store, fetch)| {
+            (*joined == start_offset && *store == self.store) || !fetch.succeeded()
+        });
+        if let Some((_, _, fetch)) = joinable
+            .iter()
+            .find(|(joined, store, _)| *joined == start_offset && *store == self.store)
+        {
             return Some(fetch.wait());
         }
         let fetch = start(self.begin_keyed(start_offset, keyed_end_offset)?);
         let wait = fetch.wait();
-        joinable.push((start_offset, fetch));
+        joinable.push((start_offset, self.store, fetch));
         Some(wait)
     }
 
@@ -1305,7 +1358,9 @@ impl IndexFetchFence {
             self.fetches
                 .joinable
                 .borrow_mut()
-                .retain(|(joined, fetch)| *joined != start_offset || !fetch.is_over());
+                .retain(|(joined, store, fetch)| {
+                    *joined != start_offset || *store != self.store || !fetch.is_over()
+                });
         }
     }
 
